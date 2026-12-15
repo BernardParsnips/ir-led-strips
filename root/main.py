@@ -1,3 +1,4 @@
+import _thread
 import asyncio
 import random
 import time
@@ -17,6 +18,12 @@ is_on = True
 pending_action = None
 previous_action = None
 strip_loop_task = None
+ir_action_lock = _thread.allocate_lock()
+ir_action_ready = asyncio.ThreadSafeFlag()
+ir_running = True
+ir_thread_started = False
+ir_stopped = False
+pending_ir_error = None
 
 
 def ir_callback(data, addr, ctrl):
@@ -24,22 +31,51 @@ def ir_callback(data, addr, ctrl):
     if data < -1:
         return
     if data == -1:
-        if previous_action is not None:
-            pending_action = previous_action
-        return
-
-    if data in POWER_MAP:
-        pending_action = ("power", POWER_MAP[data])
+        action = previous_action
+    elif data in POWER_MAP:
+        action = ("power", POWER_MAP[data])
     elif data in IR_BUTTON_MAP:
-        pending_action = ("preset", IR_BUTTON_MAP[data])
-        if pending_action[1] in ["up", "down"]:
-            previous_action = pending_action
+        action = ("preset", IR_BUTTON_MAP[data])
+        if action[1] in ("up", "down"):
+            previous_action = action
         else:
             previous_action = None
-    
-    print('Data {:02x} Addr {:04x} Ctrl: {} Pending Action: {}'.format(
-        data, addr, ctrl, pending_action
-    ))
+    else:
+        return
+
+    if action is not None:
+        ir_action_lock.acquire()
+        try:
+            pending_action = (action, data, addr, ctrl)
+        finally:
+            ir_action_lock.release()
+        ir_action_ready.set()
+
+
+def ir_error_callback(error):
+    global pending_ir_error
+    ir_action_lock.acquire()
+    try:
+        pending_ir_error = error
+    finally:
+        ir_action_lock.release()
+    ir_action_ready.set()
+
+
+def ir_receiver_thread():
+    global ir_stopped
+    receiver = None
+    try:
+        receiver = NEC_16(Pin(15, Pin.IN), ir_callback)
+        receiver.error_function(ir_error_callback)
+        while ir_running:
+            time.sleep_ms(50)
+    finally:
+        try:
+            if receiver is not None:
+                receiver.close()
+        finally:
+            ir_stopped = True
 
 
 async def drive_strips(s1, s2, fps=FPS):
@@ -103,11 +139,25 @@ async def turn_off(strip):
 
 
 async def control_presets(strip1, strip2):
-    global pending_action, is_on
+    global pending_action, pending_ir_error, is_on
     while True:
-        if pending_action is not None:
-            kind, value = pending_action
+        await ir_action_ready.wait()
+        ir_action_lock.acquire()
+        try:
+            event = pending_action
             pending_action = None
+            error = pending_ir_error
+            pending_ir_error = None
+        finally:
+            ir_action_lock.release()
+
+        if error is not None:
+            print("IR error:", error)
+        if event is not None:
+            (kind, value), data, addr, ctrl = event
+            print('Data {:02x} Addr {:04x} Ctrl: {} Pending Action: {}'.format(
+                data, addr, ctrl, (kind, value)
+            ))
 
             if kind == "power":
                 if value == "off" and is_on:
@@ -228,17 +278,19 @@ async def main(strip1, strip2):
 
 strip1 = WaveNeoPixel(pin_num=2, num_leds=30, fps=FPS)
 strip2 = WaveNeoPixel(pin_num=17, num_leds=30, fps=FPS)
-ir = NEC_16(Pin(15, Pin.IN), ir_callback)
-ir.error_function(lambda err: print("IR error:", err))
 onboard_led = Pin(25, Pin.OUT)
 
 try:
+    _thread.start_new_thread(ir_receiver_thread, ())
+    ir_thread_started = True
     onboard_led.on()
     asyncio.run(main(strip1, strip2))
 except KeyboardInterrupt:
     pass
 finally:
+    ir_running = False
+    while ir_thread_started and not ir_stopped:
+        time.sleep_ms(10)
     strip1.stop()
     strip2.stop()
-    ir.close()
     onboard_led.off()
