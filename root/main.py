@@ -1,3 +1,4 @@
+import _thread
 import asyncio
 import random
 import time
@@ -19,6 +20,10 @@ previous_action = None
 pending_ir_log = None
 pending_ir_error = None
 strip_loop_task = None
+ir_action_lock = _thread.allocate_lock()
+led_running = True
+led_thread_started = False
+led_thread_stopped = False
 
 
 def ir_callback(data, addr, ctrl):
@@ -27,23 +32,39 @@ def ir_callback(data, addr, ctrl):
         return
     if data == -1:
         if previous_action is not None:
-            pending_action = previous_action
+            ir_action_lock.acquire()
+            try:
+                pending_action = previous_action
+            finally:
+                ir_action_lock.release()
         return
 
     previous_action = None
     if data in POWER_MAP:
-        pending_action = ("power", POWER_MAP[data])
+        action = ("power", POWER_MAP[data])
     elif data in IR_BUTTON_MAP:
-        pending_action = ("preset", IR_BUTTON_MAP[data])
-        if pending_action[1] in ["up", "down"]:
-            previous_action = pending_action
+        action = ("preset", IR_BUTTON_MAP[data])
+        if action[1] in ("up", "down"):
+            previous_action = action
+    else:
+        action = None
 
-    pending_ir_log = (data, addr, ctrl, pending_action)
+    ir_action_lock.acquire()
+    try:
+        if action is not None:
+            pending_action = action
+        pending_ir_log = (data, addr, ctrl, action)
+    finally:
+        ir_action_lock.release()
 
 
 def ir_error_callback(error):
     global pending_ir_error
-    pending_ir_error = error
+    ir_action_lock.acquire()
+    try:
+        pending_ir_error = error
+    finally:
+        ir_action_lock.release()
 
 
 async def drive_strips(s1, s2, fps=FPS):
@@ -56,7 +77,7 @@ async def drive_strips(s1, s2, fps=FPS):
     last_ms = time.ticks_ms()
 
     try:
-        while True:
+        while led_running:
             now_ms = time.ticks_ms()
             dt = time.ticks_diff(now_ms, last_ms) / 1000.0
             last_ms = now_ms
@@ -108,20 +129,28 @@ async def turn_off(strip):
 
 async def control_presets(strip1, strip2):
     global pending_action, pending_ir_error, pending_ir_log, is_on
-    while True:
-        if pending_ir_log is not None:
-            data, addr, ctrl, action = pending_ir_log
-            pending_ir_log = None
-            print('Data {:02x} Addr {:04x} Ctrl: {} Pending Action: {}'.format(
-                data, addr, ctrl, action
-            ))
-        if pending_ir_error is not None:
-            print("IR error:", pending_ir_error)
-            pending_ir_error = None
-
-        if pending_action is not None:
-            kind, value = pending_action
+    while led_running:
+        ir_action_lock.acquire()
+        try:
+            action = pending_action
             pending_action = None
+            ir_log = pending_ir_log
+            pending_ir_log = None
+            ir_error = pending_ir_error
+            pending_ir_error = None
+        finally:
+            ir_action_lock.release()
+
+        if ir_log is not None:
+            data, addr, ctrl, logged_action = ir_log
+            print('Data {:02x} Addr {:04x} Ctrl: {} Pending Action: {}'.format(
+                data, addr, ctrl, logged_action
+            ))
+        if ir_error is not None:
+            print("IR error:", ir_error)
+
+        if action is not None:
+            kind, value = action
 
             if kind == "power":
                 if value == "off" and is_on:
@@ -236,23 +265,49 @@ async def main(strip1, strip2):
         turn_on(strip2, start_delay_ms=16)
     )
     if strip_loop_task is None or strip_loop_task.done():
-        strip_loop_task = asyncio.create_task(drive_strips(strip1, strip2, fps=30))
+        strip_loop_task = asyncio.create_task(drive_strips(strip1, strip2, fps=FPS))
     await control_presets(strip1, strip2)
+    if strip_loop_task is not None:
+        await strip_loop_task
 
 
-strip1 = WaveNeoPixel(pin_num=2, num_leds=30, fps=FPS)
-strip2 = WaveNeoPixel(pin_num=17, num_leds=30, fps=FPS)
+def led_controller_thread():
+    global led_thread_stopped
+    strip1 = None
+    strip2 = None
+    try:
+        strip1 = WaveNeoPixel(pin_num=2, num_leds=30, fps=FPS)
+        strip2 = WaveNeoPixel(pin_num=17, num_leds=30, fps=FPS)
+        asyncio.run(main(strip1, strip2))
+    finally:
+        try:
+            if strip1 is not None:
+                strip1.stop()
+        finally:
+            try:
+                if strip2 is not None:
+                    strip2.stop()
+            finally:
+                led_thread_stopped = True
+
+
 ir = NEC_16(Pin(15, Pin.IN), ir_callback)
 ir.error_function(ir_error_callback)
 onboard_led = Pin(25, Pin.OUT)
 
 try:
+    _thread.start_new_thread(led_controller_thread, ())
+    led_thread_started = True
     onboard_led.on()
-    asyncio.run(main(strip1, strip2))
+    while led_running and not led_thread_stopped:
+        time.sleep_ms(50)
+    if led_running and led_thread_stopped:
+        raise RuntimeError("LED controller thread stopped unexpectedly")
 except KeyboardInterrupt:
     pass
 finally:
-    strip1.stop()
-    strip2.stop()
+    led_running = False
+    while led_thread_started and not led_thread_stopped:
+        time.sleep_ms(10)
     ir.close()
     onboard_led.off()
