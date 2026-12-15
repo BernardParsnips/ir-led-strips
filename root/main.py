@@ -16,18 +16,16 @@ POWER_MAP = {
 
 is_on = True
 pending_action = None
+pending_action_version = 0
 previous_action = None
 strip_loop_task = None
-ir_action_lock = _thread.allocate_lock()
-ir_action_ready = asyncio.ThreadSafeFlag()
 ir_running = True
 ir_thread_started = False
 ir_stopped = False
-pending_ir_error = None
 
 
 def ir_callback(data, addr, ctrl):
-    global pending_action, previous_action
+    global pending_action, pending_action_version, previous_action
     if data < -1:
         return
     if data == -1:
@@ -44,22 +42,14 @@ def ir_callback(data, addr, ctrl):
         return
 
     if action is not None:
-        ir_action_lock.acquire()
-        try:
-            pending_action = (action, data, addr, ctrl)
-        finally:
-            ir_action_lock.release()
-        ir_action_ready.set()
+        # Odd versions mark an in-progress mailbox update.
+        pending_action_version += 1
+        pending_action = (action, data, addr, ctrl)
+        pending_action_version += 1
 
 
 def ir_error_callback(error):
-    global pending_ir_error
-    ir_action_lock.acquire()
-    try:
-        pending_ir_error = error
-    finally:
-        ir_action_lock.release()
-    ir_action_ready.set()
+    print("IR error:", error)
 
 
 def ir_receiver_thread():
@@ -139,48 +129,42 @@ async def turn_off(strip):
 
 
 async def control_presets(strip1, strip2):
-    global pending_action, pending_ir_error, is_on
+    global is_on
+    last_action_version = 0
     while True:
-        await ir_action_ready.wait()
-        ir_action_lock.acquire()
-        try:
+        version = pending_action_version
+        if version != last_action_version and not version & 1:
             event = pending_action
-            pending_action = None
-            error = pending_ir_error
-            pending_ir_error = None
-        finally:
-            ir_action_lock.release()
+            if version == pending_action_version:
+                last_action_version = version
+                if event is not None:
+                    (kind, value), data, addr, ctrl = event
+                    print('Data {:02x} Addr {:04x} Ctrl: {} Pending Action: {}'.format(
+                        data, addr, ctrl, (kind, value)
+                    ))
 
-        if error is not None:
-            print("IR error:", error)
-        if event is not None:
-            (kind, value), data, addr, ctrl = event
-            print('Data {:02x} Addr {:04x} Ctrl: {} Pending Action: {}'.format(
-                data, addr, ctrl, (kind, value)
-            ))
-
-            if kind == "power":
-                if value == "off" and is_on:
-                    await asyncio.gather(
-                        turn_off(strip1),
-                        turn_off(strip2)
-                    )
-                    is_on = False
-                elif value == "on" and not is_on:
-                    await asyncio.gather(
-                        turn_on(strip1),
-                        turn_on(strip2, start_delay_ms=16)
-                    )
-                    is_on = True
-            elif kind == "preset" and is_on:
-                if value in ("up", "down"):
-                    apply_step(strip1, value)
-                    apply_step(strip2, value)
-                else:
-                    await asyncio.gather(
-                        apply_preset(strip1, value),
-                        apply_preset(strip2, value)
-                    )
+                    if kind == "power":
+                        if value == "off" and is_on:
+                            await asyncio.gather(
+                                turn_off(strip1),
+                                turn_off(strip2)
+                            )
+                            is_on = False
+                        elif value == "on" and not is_on:
+                            await asyncio.gather(
+                                turn_on(strip1),
+                                turn_on(strip2, start_delay_ms=16)
+                            )
+                            is_on = True
+                    elif kind == "preset" and is_on:
+                        if value in ("up", "down"):
+                            apply_step(strip1, value)
+                            apply_step(strip2, value)
+                        else:
+                            await asyncio.gather(
+                                apply_preset(strip1, value),
+                                apply_preset(strip2, value)
+                            )
 
         await asyncio.sleep_ms(20)
 
