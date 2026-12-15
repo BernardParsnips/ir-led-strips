@@ -1,4 +1,3 @@
-import _thread
 import asyncio
 import random
 import time
@@ -16,56 +15,31 @@ POWER_MAP = {
 
 is_on = True
 pending_action = None
-pending_action_version = 0
 previous_action = None
 strip_loop_task = None
-ir_running = True
-ir_thread_started = False
-ir_stopped = False
 
 
 def ir_callback(data, addr, ctrl):
-    global pending_action, pending_action_version, previous_action
+    global pending_action, previous_action
     if data < -1:
         return
     if data == -1:
-        action = previous_action
-    elif data in POWER_MAP:
-        action = ("power", POWER_MAP[data])
-    elif data in IR_BUTTON_MAP:
-        action = ("preset", IR_BUTTON_MAP[data])
-        if action[1] in ("up", "down"):
-            previous_action = action
-        else:
-            previous_action = None
-    else:
+        if previous_action is not None:
+            pending_action = previous_action
         return
 
-    if action is not None:
-        # Odd versions mark an in-progress mailbox update.
-        pending_action_version += 1
-        pending_action = (action, data, addr, ctrl)
-        pending_action_version += 1
+    if data in POWER_MAP:
+        pending_action = ("power", POWER_MAP[data])
+    elif data in IR_BUTTON_MAP:
+        pending_action = ("preset", IR_BUTTON_MAP[data])
+        if pending_action[1] in ["up", "down"]:
+            previous_action = pending_action
+        else:
+            previous_action = None
 
-
-def ir_error_callback(error):
-    print("IR error:", error)
-
-
-def ir_receiver_thread():
-    global ir_stopped
-    receiver = None
-    try:
-        receiver = NEC_16(Pin(15, Pin.IN), ir_callback)
-        receiver.error_function(ir_error_callback)
-        while ir_running:
-            time.sleep_ms(50)
-    finally:
-        try:
-            if receiver is not None:
-                receiver.close()
-        finally:
-            ir_stopped = True
+    print('Data {:02x} Addr {:04x} Ctrl: {} Pending Action: {}'.format(
+        data, addr, ctrl, pending_action
+    ))
 
 
 async def drive_strips(s1, s2, fps=FPS):
@@ -129,42 +103,34 @@ async def turn_off(strip):
 
 
 async def control_presets(strip1, strip2):
-    global is_on
-    last_action_version = 0
+    global pending_action, is_on
     while True:
-        version = pending_action_version
-        if version != last_action_version and not version & 1:
-            event = pending_action
-            if version == pending_action_version:
-                last_action_version = version
-                if event is not None:
-                    (kind, value), data, addr, ctrl = event
-                    print('Data {:02x} Addr {:04x} Ctrl: {} Pending Action: {}'.format(
-                        data, addr, ctrl, (kind, value)
-                    ))
+        if pending_action is not None:
+            kind, value = pending_action
+            pending_action = None
 
-                    if kind == "power":
-                        if value == "off" and is_on:
-                            await asyncio.gather(
-                                turn_off(strip1),
-                                turn_off(strip2)
-                            )
-                            is_on = False
-                        elif value == "on" and not is_on:
-                            await asyncio.gather(
-                                turn_on(strip1),
-                                turn_on(strip2, start_delay_ms=16)
-                            )
-                            is_on = True
-                    elif kind == "preset" and is_on:
-                        if value in ("up", "down"):
-                            apply_step(strip1, value)
-                            apply_step(strip2, value)
-                        else:
-                            await asyncio.gather(
-                                apply_preset(strip1, value),
-                                apply_preset(strip2, value)
-                            )
+            if kind == "power":
+                if value == "off" and is_on:
+                    await asyncio.gather(
+                        turn_off(strip1),
+                        turn_off(strip2)
+                    )
+                    is_on = False
+                elif value == "on" and not is_on:
+                    await asyncio.gather(
+                        turn_on(strip1),
+                        turn_on(strip2, start_delay_ms=16)
+                    )
+                    is_on = True
+            elif kind == "preset" and is_on:
+                if value in ("up", "down"):
+                    apply_step(strip1, value)
+                    apply_step(strip2, value)
+                else:
+                    await asyncio.gather(
+                        apply_preset(strip1, value),
+                        apply_preset(strip2, value)
+                    )
 
         await asyncio.sleep_ms(20)
 
@@ -262,19 +228,17 @@ async def main(strip1, strip2):
 
 strip1 = WaveNeoPixel(pin_num=2, num_leds=30, fps=FPS)
 strip2 = WaveNeoPixel(pin_num=17, num_leds=30, fps=FPS)
+ir = NEC_16(Pin(15, Pin.IN), ir_callback)
+ir.error_function(lambda err: print("IR error:", err))
 onboard_led = Pin(25, Pin.OUT)
 
 try:
-    _thread.start_new_thread(ir_receiver_thread, ())
-    ir_thread_started = True
     onboard_led.on()
     asyncio.run(main(strip1, strip2))
 except KeyboardInterrupt:
     pass
 finally:
-    ir_running = False
-    while ir_thread_started and not ir_stopped:
-        time.sleep_ms(10)
     strip1.stop()
     strip2.stop()
+    ir.close()
     onboard_led.off()
