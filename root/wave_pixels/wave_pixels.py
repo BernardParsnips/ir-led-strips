@@ -531,13 +531,13 @@ class WaveNeoPixel:
         self.time_shift = new_shift
         self._dirty = True
 
-      if self._modulators:
-        mod_updates = {
-          param: mod.tick(dt) for param, mod in self._modulators.items()
-        }
-        self.update(**mod_updates)
-      elif self._dirty:
-        self.update()
+    if self._modulators:
+      mod_updates = {
+        param: mod.tick(dt) for param, mod in self._modulators.items()
+      }
+      self.update(**mod_updates)
+    elif self._dirty:
+      self.update()
 
   def stop(self):
     """Halt the run() loop, wait for WS2812B latch reset, and turn all LEDs off."""

@@ -16,11 +16,13 @@ POWER_MAP = {
 is_on = True
 pending_action = None
 previous_action = None
+pending_ir_log = None
+pending_ir_error = None
 strip_loop_task = None
 
 
 def ir_callback(data, addr, ctrl):
-    global pending_action, previous_action
+    global pending_action, previous_action, pending_ir_log
     if data < -1:
         return
     if data == -1:
@@ -28,18 +30,20 @@ def ir_callback(data, addr, ctrl):
             pending_action = previous_action
         return
 
+    previous_action = None
     if data in POWER_MAP:
         pending_action = ("power", POWER_MAP[data])
     elif data in IR_BUTTON_MAP:
         pending_action = ("preset", IR_BUTTON_MAP[data])
         if pending_action[1] in ["up", "down"]:
             previous_action = pending_action
-        else:
-            previous_action = None
 
-    print('Data {:02x} Addr {:04x} Ctrl: {} Pending Action: {}'.format(
-        data, addr, ctrl, pending_action
-    ))
+    pending_ir_log = (data, addr, ctrl, pending_action)
+
+
+def ir_error_callback(error):
+    global pending_ir_error
+    pending_ir_error = error
 
 
 async def drive_strips(s1, s2, fps=FPS):
@@ -103,8 +107,18 @@ async def turn_off(strip):
 
 
 async def control_presets(strip1, strip2):
-    global pending_action, is_on
+    global pending_action, pending_ir_error, pending_ir_log, is_on
     while True:
+        if pending_ir_log is not None:
+            data, addr, ctrl, action = pending_ir_log
+            pending_ir_log = None
+            print('Data {:02x} Addr {:04x} Ctrl: {} Pending Action: {}'.format(
+                data, addr, ctrl, action
+            ))
+        if pending_ir_error is not None:
+            print("IR error:", pending_ir_error)
+            pending_ir_error = None
+
         if pending_action is not None:
             kind, value = pending_action
             pending_action = None
@@ -229,7 +243,7 @@ async def main(strip1, strip2):
 strip1 = WaveNeoPixel(pin_num=2, num_leds=30, fps=FPS)
 strip2 = WaveNeoPixel(pin_num=17, num_leds=30, fps=FPS)
 ir = NEC_16(Pin(15, Pin.IN), ir_callback)
-ir.error_function(lambda err: print("IR error:", err))
+ir.error_function(ir_error_callback)
 onboard_led = Pin(25, Pin.OUT)
 
 try:
