@@ -67,11 +67,9 @@ def ir_error_callback(error):
         ir_action_lock.release()
 
 
-async def drive_strips(s1, s2, fps=FPS):
-    s1._running = True
-    s2._running = True
-    s1._dirty = True
-    s2._dirty = True
+async def drive_strip(strip, fps=FPS):
+    strip._running = True
+    strip._dirty = True
 
     frame_ms = max(1, int(1000 / fps))
     last_ms = time.ticks_ms()
@@ -82,20 +80,15 @@ async def drive_strips(s1, s2, fps=FPS):
             dt = time.ticks_diff(now_ms, last_ms) / 1000.0
             last_ms = now_ms
 
-            s1.step_frame(dt)
-            s2.step_frame(dt)
+            strip.step_frame(dt)
 
             elapsed_ms = time.ticks_diff(time.ticks_ms(), now_ms)
             await asyncio.sleep_ms(max(1, frame_ms - elapsed_ms))
     finally:
-        s1._running = False
-        s2._running = False
+        strip._running = False
 
 
-async def turn_on(strip, start_delay_ms=0):
-    if start_delay_ms > 0:
-        await asyncio.sleep_ms(start_delay_ms)
-    
+async def turn_on(strip):
     preset = PRESETS.get("flat_line", {})
     hsv = preset.get("params", {}).get("hsv")
     max_brightness = preset.get("params", {}).get("max_brightness")
@@ -127,7 +120,7 @@ async def turn_off(strip):
     strip.stop()
 
 
-async def control_presets(strip1, strip2):
+async def control_presets(strip):
     global pending_action, pending_ir_error, pending_ir_log, is_on
     while led_running:
         ir_action_lock.acquire()
@@ -154,26 +147,16 @@ async def control_presets(strip1, strip2):
 
             if kind == "power":
                 if value == "off" and is_on:
-                    await asyncio.gather(
-                        turn_off(strip1),
-                        turn_off(strip2)
-                    )
+                    await turn_off(strip)
                     is_on = False
                 elif value == "on" and not is_on:
-                    await asyncio.gather(
-                        turn_on(strip1),
-                        turn_on(strip2, start_delay_ms=16)
-                    )
+                    await turn_on(strip)
                     is_on = True
             elif kind == "preset" and is_on:
                 if value in ("up", "down"):
-                    apply_step(strip1, value)
-                    apply_step(strip2, value)
+                    apply_step(strip, value)
                 else:
-                    await asyncio.gather(
-                        apply_preset(strip1, value),
-                        apply_preset(strip2, value)
-                    )
+                    await apply_preset(strip, value)
 
         await asyncio.sleep_ms(20)
 
@@ -258,37 +241,28 @@ async def fluorescent_warmup(
         strip._running = was_running
 
 
-async def main(strip1, strip2):
+async def main(strip):
     global strip_loop_task
-    await asyncio.gather(
-        turn_on(strip1),
-        turn_on(strip2, start_delay_ms=16)
-    )
+    await turn_on(strip)
     if strip_loop_task is None or strip_loop_task.done():
-        strip_loop_task = asyncio.create_task(drive_strips(strip1, strip2, fps=FPS))
-    await control_presets(strip1, strip2)
+        strip_loop_task = asyncio.create_task(drive_strip(strip, fps=FPS))
+    await control_presets(strip)
     if strip_loop_task is not None:
         await strip_loop_task
 
 
 def led_controller_thread():
     global led_thread_stopped
-    strip1 = None
-    strip2 = None
+    strip = None
     try:
-        strip1 = WaveNeoPixel(pin_num=2, num_leds=30, fps=FPS)
-        strip2 = WaveNeoPixel(pin_num=17, num_leds=30, fps=FPS)
-        asyncio.run(main(strip1, strip2))
+        strip = WaveNeoPixel(pin_num=2, num_leds=30, fps=FPS)
+        asyncio.run(main(strip))
     finally:
         try:
-            if strip1 is not None:
-                strip1.stop()
+            if strip is not None:
+                strip.stop()
         finally:
-            try:
-                if strip2 is not None:
-                    strip2.stop()
-            finally:
-                led_thread_stopped = True
+            led_thread_stopped = True
 
 
 ir = NEC_16(Pin(15, Pin.IN), ir_callback)
